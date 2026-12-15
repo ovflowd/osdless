@@ -7,8 +7,8 @@
   `--enable-cross-instance-locks`.
 - **On macOS, "osdless reads only with exactly one external display and one External
   DCPAVServiceProxy".** osdless cannot yet tell which proxy belongs to which display, so it reads
-  only with one external monitor connected. **"osdless only reads on macOS for now"**: writes are
-  not implemented there yet.
+  only with one external monitor connected. **"on macOS osdless writes only while it shows USB-C"**: switch
+  the monitor to its USB-C input first; `--untested` does not lift this.
 - **"N displays match".** Add `--serial`, `--model`, `--connector` or `--bus`; `osdless list` shows
   them all, with their serial numbers.
 - **"… is not in this monitor's capabilities".** The monitor does not list that code, bit or value,

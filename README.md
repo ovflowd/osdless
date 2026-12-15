@@ -8,7 +8,7 @@ saving, KVM and inputs.
 
 ASUS only makes an app for these settings on Windows. osdless reads and changes them through
 [ddcutil](https://www.ddcutil.com) and checks every change it makes. It's a single Python file.
-On a Mac with Apple Silicon it only reads them, for now.
+On a Mac with Apple Silicon it reads them, and writes only with `--untested` while the monitor shows USB-C.
 
 > [!WARNING]
 > osdless is built on reverse engineering ASUS's manufacturer-specific monitor settings, so a change
@@ -84,8 +84,8 @@ osdless kvm usb-c --yes     # move the monitor's USB hub to the USB-C computer
 | ProArt, other ASUS monitors and other brands | Read-only |
 
 Untested means osdless supports the monitor, but nobody has tried it there yet, so changes need
-`--untested <model>`. On macOS, osdless only reads any monitor, and that read path has not run on a
-real Mac yet. If you try one, please [report it](#reporting-a-monitor).
+`--untested <model>`. On macOS every write is untested, and a write goes out only while the monitor
+shows USB-C (0x60 = 0x1A). If you try one, please [report it](#reporting-a-monitor).
 [docs/supported-monitors.md](docs/supported-monitors.md) has the details per setting.
 
 ## How it works

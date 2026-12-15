@@ -16,7 +16,7 @@ checks before a change, and what it reads and writes.
 - For `oled clean` only: `systemd-inhibit`, or KDE's `kde-inhibit` and `busctl`. For the journal
   lines of every write: `logger` (util-linux).
 
-On macOS osdless only reads, and the read path has not run on a real Mac yet:
+On macOS osdless reads, and writes only with `--untested` while the monitor shows USB-C:
 
 - A Mac with Apple Silicon. Intel Macs are not supported.
 - One external monitor (see [Choosing a monitor](#choosing-a-monitor)), with DDC/CI turned on in its OSD.
@@ -153,13 +153,17 @@ All five give **`asus-v2-gaming`**, which writes the settings in the table above
   expected to take that lock too.
 - **A journal line before and after every write**, under `journalctl -t osdless`, so a run killed
   between the write and its read-back still leaves a trace.
-- **macOS only reads.** A write command is refused before osdless looks for a monitor, and again in
-  front of the write path. Below that, the macOS transport can only frame a Get VCP or capabilities
-  request: there is no Set VCP (`0x03`) packet to send, and the call that puts bytes on the bus
-  checks the opcode once more. Reads keep the Linux rules: never a never-send code, one transaction
-  at a time, at least 50 ms between them, and at most 4 attempts per read. There is no ddcutil lock
-  on macOS, so osdless's own lock is the only one: quit MonitorControl, BetterDisplay, Lunar and the
-  like before a run.
+- **macOS writes go through the same gates.** Every write still goes through `Monitor.set_value`. A
+  runner built for a read-only command can only frame a Get VCP or capabilities request, so it has no
+  Set VCP (`0x03`) packet to send; a runner built for a write frames a Set VCP for a code in neither
+  `NEVER_SEND` nor `NEVER_WRITE`, and the call that puts bytes on the bus checks the opcode, the
+  length and the code once more. Every macOS write is untested (it needs `--untested MODEL`), and the
+  monitor must read USB-C (`0x60` = `0x1A`) first: any other input, or a failed read, refuses the write,
+  and `--untested` does not lift that. `oled clean` is refused on macOS, since it needs a sleep inhibitor.
+  Reads keep the Linux rules: never a never-send code, one transaction at a time, at least 50 ms between
+  them, and at most 4 attempts per read. A Set VCP gets no reply, so the read-back after it is the proof.
+  There is no ddcutil lock on macOS, so osdless's own lock is the only one: quit MonitorControl,
+  BetterDisplay, Lunar and the like before a run.
 
 ## Pixel cleaning
 

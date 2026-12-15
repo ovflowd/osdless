@@ -98,10 +98,9 @@ TIMEOUT_SET = 10.0
 TIMEOUT_VERSION = 10.0
 
 MACOS = sys.platform == "darwin"
-MACOS_READ_ONLY = (
-    "osdless only reads on macOS for now: writes there wait until `osdless report` has proven the read path "
-    "on a real Mac"
-)
+# On macOS a write goes out only while the monitor shows this input (0x60), the USB-C port, since that is the
+# link the macOS backend has been tried on.
+MACOS_WRITE_INPUT = 0x1A
 # DDC/CI framing on macOS, where osdless frames the packets itself (ddcutil does it on Linux). The DDC/CI
 # chip answers at 7-bit address 0x37 (0x6E on the wire), the host writes as 0x51 and replies come from 0x50.
 DDC_CHIP = 0x37
@@ -110,11 +109,12 @@ DDC_HOST = 0x51
 DDC_REPLY_SEED = 0x50
 GET_VCP = 0x01
 GET_VCP_REPLY = 0x02
+SET_VCP = 0x03
 CAPS_REQUEST = 0xF3
 CAPS_REPLY = 0xE3
-# The only requests osdless builds on macOS. Set VCP (0x03) is left out on purpose: writes are not
-# implemented there, so no such packet can be put together.
+# The requests osdless builds on macOS: reads always, and Set VCP only for a runner built with writes=True.
 IOAV_REQUESTS = frozenset({GET_VCP, CAPS_REQUEST})
+IOAV_WRITE_REQUESTS = IOAV_REQUESTS | {SET_VCP}
 GET_VCP_REPLY_SIZE = 11
 # Source, length, opcode, a 16-bit offset, up to 32 bytes of capabilities and a checksum.
 CAPS_REPLY_SIZE = 38
@@ -667,13 +667,19 @@ def ddc_checksum(seed: int, data: bytes) -> int:
     return seed
 
 
-def ddc_request(payload: bytes) -> bytes:
-    """Frames a Get VCP or capabilities request for IOAVServiceWriteI2C, and refuses to frame anything else."""
-    if not payload or payload[0] not in IOAV_REQUESTS:
+def ddc_request(payload: bytes, *, writes: bool = False) -> bytes:
+    """Frames a Get VCP or capabilities request, or with writes a Set VCP, for IOAVServiceWriteI2C.
+
+    Refuses to frame anything else, and a Set VCP for a code osdless never sends or never writes.
+    """
+    allowed = IOAV_WRITE_REQUESTS if writes else IOAV_REQUESTS
+    if not payload or payload[0] not in allowed:
         what = f"0x{payload[0]:02X}" if payload else "an empty request"
         raise Refused(f"osdless does not send DDC/CI {what} on macOS")
     if payload[0] == GET_VCP and (len(payload) != 2 or payload[1] in NEVER_SEND):
         raise Refused(f"osdless does not send Get VCP {payload[1:].hex(' ')} on macOS")
+    if payload[0] == SET_VCP and (len(payload) != 4 or payload[1] in NEVER_SEND or payload[1] in NEVER_WRITE):
+        raise Refused(f"osdless does not send Set VCP {payload[1:].hex(' ')} on macOS")
     body = bytes([0x80 | len(payload), *payload])
     # The chip and host addresses go on the wire through the call's arguments, but count in the checksum.
     return body + bytes([ddc_checksum(DDC_DEST ^ DDC_HOST, body)])
@@ -793,9 +799,11 @@ class IoKit:
         finally:
             self.cf_release(value)
 
-    def write_i2c(self, service: int, packet: bytes) -> int:
-        # The last check before the bus, behind ddc_request's: only its two kinds of request get here.
-        if len(packet) < 2 or packet[1] not in IOAV_REQUESTS:
+    def write_i2c(self, service: int, packet: bytes, *, writes: bool = False) -> int:
+        # The last check before the bus, behind ddc_request's: only its kinds of request get here.
+        if len(packet) < 2 or packet[1] not in (IOAV_WRITE_REQUESTS if writes else IOAV_REQUESTS):
+            raise Refused(f"osdless does not send {packet.hex(' ')} on macOS")
+        if packet[1] == SET_VCP and (len(packet) != 6 or packet[2] in NEVER_SEND or packet[2] in NEVER_WRITE):
             raise Refused(f"osdless does not send {packet.hex(' ')} on macOS")
         data = ctypes.create_string_buffer(packet, len(packet))
         status: int = self.av_write(service, DDC_CHIP, DDC_HOST, data, len(packet))
@@ -858,14 +866,16 @@ def ioreg_framebuffers() -> list[Framebuffer]:
 
 
 class Ioav:
-    """Reads a monitor over DDC/CI through IOAVService, one transaction at a time, and never writes to it.
+    """Talks to a monitor over DDC/CI through IOAVService, one transaction at a time.
 
-    It frames only Get VCP and capabilities requests (see ddc_request), so a Set VCP packet cannot be built.
+    A runner built with writes=False frames only Get VCP and capabilities requests (see ddc_request), so a
+    Set VCP packet cannot be built; every read-only command uses one.
     """
 
     name = "IOAVService"
 
-    def __init__(self) -> None:
+    def __init__(self, *, writes: bool = False) -> None:
+        self.writes = writes
         self._io: IoKit | None = None
         self._service: int | None = None
         self._last_end = 0.0
@@ -912,6 +922,21 @@ class Ioav:
         finally:
             self._last_end = time.monotonic()
         return data if status == 0 else None
+
+    def set_vcp(self, code: int, value: int) -> int:
+        """Sends one Set VCP, which the monitor does not answer. Returns IOAVServiceWriteI2C's status."""
+        if not self.writes:
+            raise Refused("this command only reads, so it cannot send a Set VCP")
+        packet = ddc_request(bytes([SET_VCP, code, value >> 8, value & 0xFF]), writes=True)
+        if self._service is None:
+            raise Refused("the monitor has not been paired with its DCPAVServiceProxy")
+        wait = MIN_GAP - (time.monotonic() - self._last_end)
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            return self.io.write_i2c(self._service, packet, writes=True)
+        finally:
+            self._last_end = time.monotonic()
 
     def get(self, code: int) -> Reading | str:
         result: Reading | str = "no reply"
@@ -1278,6 +1303,8 @@ class Monitor:
         ddc_of: str | None = None
         if isinstance(self.ddc, Ioav):
             display = select([self.ddc.paired()], self.selector, DrmMap({}, {}))
+            transport = self.ddc.framebuffer.transport if self.ddc.framebuffer else None
+            link = Link(display.connector or "the external display", transport) if transport else None
         else:
             drm = map_connectors()
             display = select(detect_displays(self.ddc), self.selector, drm)
@@ -1413,7 +1440,9 @@ class Monitor:
         reasons = []
         if (display.model.upper(), feature.name) not in VERIFIED:
             reasons.append(f"{feature.name} has not been verified on the {display.model}")
-        if self.link is not None and self.link.transport != "DisplayPort":
+        if isinstance(self.ddc, Ioav):
+            reasons.append("writes through IOAVService on macOS have not been verified on any monitor")
+        elif self.link is not None and self.link.transport != "DisplayPort":
             reasons.append(f"writes over {self.link.transport} have not been verified on any monitor")
         elif self.input_reason:
             reasons.append(self.input_reason)
@@ -1423,6 +1452,9 @@ class Monitor:
 
     def read_input(self, reading: Reading | str | None = None) -> None:
         if self.input_reason is not None or not self.profile.writes or self.write_block:
+            return
+        if isinstance(self.ddc, Ioav):
+            self.read_macos_input(reading)
             return
         if self.link is None or self.link.transport != "DisplayPort":
             return
@@ -1448,6 +1480,34 @@ class Monitor:
             f"through an adapter or a dock, and writes over {name} have not been verified on any monitor"
         )
 
+    def read_macos_input(self, reading: Reading | str | None) -> None:
+        """On macOS a write needs the monitor on USB-C (0x60 = 0x1A); anything else, or no answer, blocks it."""
+        if not self.need_caps().has(0x60):
+            self.input_reason = "the capabilities do not list 0x60, so the monitor's own input is unknown"
+            return
+        if reading is None:
+            reading = self.try_read(0x60)
+        if not isinstance(reading, Reading) or not self.plausible(0x60, reading):
+            self.input_reason = (
+                f"the monitor's own input (0x60) read {describe_reading(reading)}, so it is not known to show USB-C"
+            )
+        elif reading.cur == MACOS_WRITE_INPUT:
+            self.input_reason = ""
+        else:
+            name = INPUT_LINKS.get(reading.cur) or f"input 0x{reading.cur:02X}"
+            self.input_reason = (
+                f"the monitor's own input is {name} (0x60 = 0x{reading.cur:02X}); on macOS osdless writes only "
+                f"while it shows USB-C (0x{MACOS_WRITE_INPUT:02X})"
+            )
+
+    def check_macos_input(self) -> None:
+        # Not something --untested lifts: the input is what tells osdless the link it was tried on.
+        if isinstance(self.ddc, Ioav) and self.input_reason != "":
+            raise Refused(
+                self.input_reason
+                or "the monitor's own input (0x60) has not been read, so it is not known to show USB-C"
+            )
+
     def check_untested(self, feature: Feature, value: int | None = None) -> None:
         reasons = self.untested_reasons(feature, value)
         # identify() already refused an --untested that names another model.
@@ -1464,8 +1524,6 @@ class Monitor:
         code = feature.code
         if not self.profile.writes:
             return Availability("unavailable", f"read-only: {self.reasons[-1]}", ())
-        if isinstance(self.ddc, Ioav):
-            return Availability("unavailable", MACOS_READ_ONLY, ())
         if self.link is None:
             return Availability("unavailable", self.unmapped(), ())
         if self.write_block:
@@ -1504,9 +1562,12 @@ class Monitor:
         # Twice, so that a write refused for its other reasons reads nothing first.
         self.check_untested(feature)
         self.read_input()
+        self.check_macos_input()
         self.check_untested(feature)
 
     def unmapped(self) -> str:
+        if isinstance(self.ddc, Ioav):
+            return "macOS reports no link type for this display, so osdless only reads this monitor"
         if self.ddc_of is not None:
             return (
                 f"/dev/i2c-{self.bus} is the `ddc` adapter of {self.ddc_of}, not its DP-AUX adapter (a passive "
@@ -1521,8 +1582,6 @@ class Monitor:
         code = feature.code
         if code in NEVER_WRITE:
             raise Refused(f"0x{code:02X} is never written by osdless")
-        if isinstance(self.ddc, Ioav):
-            raise Refused(MACOS_READ_ONLY)
         if not self.profile.writes:
             model = self.display.model if self.display else "monitor"
             raise Refused(f"this {model} is read-only for osdless: {self.reasons[-1]}")
@@ -1534,6 +1593,7 @@ class Monitor:
             raise Refused(self.unmapped())
         if self.write_block:
             raise Refused(self.write_block)
+        self.check_macos_input()
         if self.link.transport == "DisplayPort" and self.input_reason is None:
             raise Refused("the monitor's own input (0x60) has not been read, so its link is unknown")
         if feature.oled and not asus_oled(self.display.model):
@@ -1579,12 +1639,11 @@ class Monitor:
     def journal(self, message: str) -> None:
         display = self.need_display()
         connector = self.link.connector if self.link else display.connector or "unmapped"
-        syslog(f"{display.model} i2c-{display.bus} {connector}: {message}")
+        where = "IOAVService" if isinstance(self.ddc, Ioav) else f"i2c-{display.bus}"
+        syslog(f"{display.model} {where} {connector}: {message}")
 
     def set_value(self, feature: Feature, value: int, what: str) -> int | None:
         """The only path to setvcp. Returns ddcutil's exit status, None on a timeout."""
-        if isinstance(self.ddc, Ioav):
-            raise Refused(MACOS_READ_ONLY)
         code = feature.code
         old = self._fresh.pop(code, None)
         if old is None:
@@ -1592,6 +1651,8 @@ class Monitor:
         self.check_write(feature, old, value)
         # Logged before sending: a run killed between setvcp and its read-back must still leave a trace.
         self.journal(f"0x{code:02X} {what}: sending old=0x{old:04X} new=0x{value:04X}")
+        if isinstance(self.ddc, Ioav):
+            return self.ddc.set_vcp(code, value)
         text = f"0x{value:02X}" if value <= 0xFF else f"0x{value:04X}"
         status, _ = self.ddc.run(
             DDCUTIL_WRITE, ["--bus", str(self.bus), "--noverify", f"0x{code:02X}", text], TIMEOUT_SET
@@ -1874,9 +1935,7 @@ def heading(mon: Monitor) -> list[str]:
     else:
         where = f"/dev/i2c-{display.bus} ({location(mon.link, mon.ddc_of)})"
     lines = [f"{display.name()} on {where}; capabilities {mon.caps_source}"]
-    if mon.profile.writes and isinstance(mon.ddc, Ioav):
-        lines.append(f"profile {mon.profile.name}: {MACOS_READ_ONLY}")
-    elif mon.profile.writes:
+    if mon.profile.writes:
         lines.append(f"profile {mon.profile.name}: writes the settings `osdless features` lists")
     else:
         lines.append(f"profile {mon.profile.name}: {mon.reasons[-1]}")
@@ -2386,13 +2445,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def preflight(args: argparse.Namespace) -> None:
     """Policy checks that need no lock and no DDC traffic."""
-    if MACOS and args.writes:
-        raise Refused(MACOS_READ_ONLY)
     if MACOS and (args.bus is not None or args.connector is not None):
         raise Refused(
             "--bus and --connector name Linux I2C buses and DRM connectors; on macOS, use --serial or --model"
         )
     feature: Feature | None = getattr(args, "feature", None)
+    if MACOS and feature is not None and feature.write is Write.CLEAN:
+        raise Refused("`oled clean` is not available on macOS: it needs a sleep inhibitor held for the whole run")
     if feature is not None and feature.warning:
         warn(feature.warning)
         if not args.yes:
@@ -2427,7 +2486,7 @@ def main(argv: list[str] | None = None) -> int:
         preflight(args)
         lock = acquire_lock()
         handler: Handler = args.handler
-        backend = Ioav() if MACOS else Ddcutil(writes=args.writes)
+        backend = Ioav(writes=args.writes) if MACOS else Ddcutil(writes=args.writes)
         return handler(Monitor(backend, selector, args.untested), args)
     except Failure as exc:
         return failed(exc, args.json)

@@ -179,7 +179,7 @@ def test_status_text_names_the_backend_and_the_read_only_rule(mac, rig):
     assert code == osdless.EXIT_OK
     head, profile = out.splitlines()[:2]
     assert head == "AUS:PG39WCDM:SYNTHETIC0001 on dispext0 (DisplayPort, through IOAVService); capabilities read live"
-    assert profile == f"profile asus-v2-gaming: {osdless.MACOS_READ_ONLY}"
+    assert profile == "profile asus-v2-gaming: writes the settings `osdless features` lists"
     assert "0xFD  OLED care          0x0029" in out
 
 
@@ -191,12 +191,12 @@ def test_list_on_macos(mac, rig):
     assert rig.helper_calls("ioreg") == [["-a", "-l", "-r", "-d", "1", "-c", "IOMobileFramebufferShim"]]
 
 
-def test_features_on_macos_offer_nothing(mac, rig):
+def test_features_on_macos_are_untested(mac, rig):
     code, out, _ = rig.run_cli("features", "--json")
     assert code == osdless.EXIT_OK
     rows = json.loads(out)["features"]
-    assert {row["status"] for row in rows} == {"unavailable"}
-    assert {row["reason"] for row in rows} == {osdless.MACOS_READ_ONLY}
+    assert {row["status"] for row in rows} == {"untested"}
+    assert all("IOAVService on macOS have not been verified" in row["reason"] for row in rows)
 
 
 def test_report_on_macos(mac, rig):
@@ -216,45 +216,118 @@ def test_report_on_macos(mac, rig):
     assert doc["registers"] == rig.fixture["registers"]
     assert doc["read_errors"] == {}
     assert doc["profile"]["name"] == "asus-v2-gaming"
-    assert {row["status"] for row in doc["features"]} == {"unavailable"}
+    assert {row["status"] for row in doc["features"]} == {"untested"}
     assert "- IOAVService on macOS 26.7.3, Apple M4 Pro" in out
     swept = {p[2] for p in mac.io.requests(0x01)}
     assert swept & osdless.NEVER_SEND == set()
 
 
-def test_no_write_packet_can_come_out_on_macos(mac, rig):
-    for argv in READ_COMMANDS:
-        assert rig.run_cli(*argv)[0] == osdless.EXIT_OK, argv
-    report(rig)
-    reads = len(mac.io.packets)
-    ioreg = len(rig.helper_calls("ioreg"))
-    for argv in write_commands():
-        code, _, err = rig.run_cli(*argv, "--untested", "PG39WCDM")
-        assert code == osdless.EXIT_REFUSED, argv
-        assert osdless.MACOS_READ_ONLY in err
-    assert len(mac.io.packets) == reads, "a refused write sent something"
-    assert len(rig.helper_calls("ioreg")) == ioreg, "a refused write looked for the monitor"
-    assert reads > 0
-    assert {packet[1] for packet in mac.io.packets} == {0x01, 0xF3}
-    assert not [packet for packet in mac.io.packets if 0x03 in packet[:2]]
+def usb_c(mac: Mac, value: int = 0x1A) -> None:
+    mac.io.regs[0x60] = (value, mac.io.regs[0x60][1])
+
+
+def sets(mac: Mac) -> list[bytes]:
+    return mac.io.requests(0x03)
+
+
+def test_a_write_on_macos_needs_untested_and_sends_one_set_vcp(mac, rig):
+    usb_c(mac)
+    code, _, err = rig.run_cli("power", "standard")
+    assert code == osdless.EXIT_REFUSED
+    assert "writes through IOAVService on macOS have not been verified" in err
+    assert sets(mac) == []
+    code, out, err = rig.run_cli("power", "standard", "--untested", "PG39WCDM")
+    assert code == osdless.EXIT_OK, err
+    # 6E 51 84 03 E1 00 00 <checksum>: Set VCP 0xE1 = 0, as DDC/CI frames it.
+    assert [p.hex(" ") for p in sets(mac)] == [
+        "84 03 e1 00 00 " + f"{osdless.ddc_checksum(0x6E ^ 0x51, bytes.fromhex('84 03 e1 00 00')):02x}"
+    ]
+    assert mac.io.regs[0xE1][0] == 0
+    assert "0xE1" in out
     assert rig.writes() == []
 
 
-def test_the_write_path_is_closed_below_the_command_line(mac, rig):
-    feature = next(f for f in osdless.FEATURES if f.name == "oled uniform")
+def test_a_write_on_macos_is_read_back_and_a_change_that_never_happened_is_reported(mac, rig):
+    usb_c(mac)
+    mac.io.ignore_sets = True
+    code, _, err = rig.run_cli("power", "standard", "--untested", "PG39WCDM")
+    assert code == osdless.EXIT_WRITE_UNCONFIRMED, err
+    assert len(sets(mac)) == 2, "one retry while the read-back still shows the old value"
+
+
+@pytest.mark.parametrize("value", [0x0F, 0x11, 0x12])
+def test_a_write_on_macos_is_refused_unless_the_monitor_shows_usb_c(mac, rig, value):
+    usb_c(mac, value)
+    code, _, err = rig.run_cli("power", "standard", "--untested", "PG39WCDM")
+    assert code == osdless.EXIT_REFUSED
+    assert "writes only while it shows USB-C" in err
+    assert sets(mac) == []
+
+
+def test_a_write_on_macos_is_refused_when_the_input_cannot_be_read(mac, rig):
+    usb_c(mac)
+    mac.io.garble[0x60] = -1
+    code, _, err = rig.run_cli("power", "standard", "--untested", "PG39WCDM")
+    assert code == osdless.EXIT_REFUSED
+    assert "not known to show USB-C" in err
+    assert sets(mac) == []
+
+
+def test_oled_clean_is_not_available_on_macos(mac, rig):
+    usb_c(mac)
+    code, _, err = rig.run_cli("oled", "clean", "--yes", "--untested", "PG39WCDM")
+    assert code == osdless.EXIT_REFUSED
+    assert "not available on macOS" in err
+    assert sets(mac) == []
+
+
+def test_every_write_command_stays_behind_its_gates_on_macos(mac, rig):
+    # Without --untested, and on a monitor showing DisplayPort, nothing may be sent.
+    usb_c(mac, 0x0F)
+    reads = len(mac.io.packets)
+    for argv in write_commands():
+        for extra in ((), ("--untested", "PG39WCDM")):
+            code, _, _ = rig.run_cli(*argv, *extra)
+            assert code == osdless.EXIT_REFUSED, argv
+    assert sets(mac) == []
+    assert {packet[1] for packet in mac.io.packets} <= {0x01, 0xF3}
+    assert len(mac.io.packets) >= reads
+
+
+def test_a_read_only_runner_cannot_build_or_send_a_set_vcp(mac, rig):
+    ddc = osdless.Ioav()
+    with pytest.raises(osdless.Refused, match="only reads"):
+        ddc.set_vcp(0xE1, 0)
+    with pytest.raises(osdless.Refused, match="does not send"):
+        osdless.ddc_request(bytes([0x03, 0xE1, 0x00, 0x00]))
     mon = osdless.Monitor(osdless.Ioav(), untested="PG39WCDM")
     mon.connect()
     mon.input_reason = ""
-    mon._fresh[0xFD] = 0x0029
-    with pytest.raises(osdless.Refused, match="only reads on macOS"):
-        mon.check_write(feature, 0x0029, 0x0069)
-    with pytest.raises(osdless.Refused, match="only reads on macOS"):
-        mon.set_value(feature, 0x0069, "oled uniform on")
-    with pytest.raises(osdless.Refused, match="only reads on macOS"):
-        mon.write_confirmed(feature, lambda cur: cur | 0x40, "oled uniform on")
-    assert mon.availability(feature).reason == osdless.MACOS_READ_ONLY
-    assert not hasattr(mon.ddc, "run") and not hasattr(mon.ddc, "setvcp")
-    assert {packet[1] for packet in mac.io.packets} <= {0x01, 0xF3}
+    feature = next(f for f in osdless.FEATURES if f.name == "power")
+    mon._fresh[0xE1] = 1
+    with pytest.raises(osdless.Refused, match="only reads"):
+        mon.set_value(feature, 0, "power standard")
+    assert sets(mac) == []
+
+
+@pytest.mark.parametrize("code", sorted(osdless.NEVER_SEND | osdless.NEVER_WRITE))
+def test_a_set_vcp_for_a_forbidden_code_cannot_be_framed_or_sent(code):
+    with pytest.raises(osdless.Refused, match="does not send Set VCP"):
+        osdless.ddc_request(bytes([0x03, code, 0x00, 0x01]), writes=True)
+    kit = object.__new__(osdless.IoKit)
+    packet = bytes([0x84, 0x03, code, 0x00, 0x01, 0x00])
+    with pytest.raises(osdless.Refused, match="does not send"):
+        kit.write_i2c(1, packet, writes=True)
+
+
+def test_a_set_vcp_frames_as_ddc_ci_specifies():
+    body = bytes.fromhex("84 03 e1 00 01")
+    assert osdless.ddc_request(bytes([0x03, 0xE1, 0x00, 0x01]), writes=True) == body + bytes(
+        [osdless.ddc_checksum(0x6E ^ 0x51, body)]
+    )
+    for payload in (bytes([0x03, 0xE1]), bytes([0x03, 0xE1, 0, 1, 0]), bytes([0x0C]), bytes([0xF1])):
+        with pytest.raises(osdless.Refused, match="does not send"):
+            osdless.ddc_request(payload, writes=True)
 
 
 def test_get_of_a_never_send_code_is_refused_on_macos(mac, rig):
