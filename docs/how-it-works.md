@@ -146,6 +146,10 @@ All five give **`asus-v2-gaming`**, which writes the settings in the table above
 - **Read-back.** osdless reads the register 200 ms after a write. It sends a setting once more only
   when the read-back still shows the old value; any other read-back stops with exit 4. `kvm` and
   `input` are read back after 2 s and never sent twice, since the switch may still be in progress.
+- **A USB device that must be attached, if you ask.** `--require-usb VID[:PID]` refuses a write unless
+  that USB device is attached to this computer (`/sys/bus/usb/devices` on Linux, `ioreg -p IOUSB` on
+  macOS), and when the list cannot be read. A KVM switch moves its USB devices along with the monitor, so
+  a keyboard behind it tells a computer whether the monitor is its own to change. Reads ignore it.
 - **Pixel cleaning stays an action.** No `0xFD` write is sent while bit `0x10` reads set, and only
   `oled clean` sets it, so a toggle can never start a cleaning run.
 - **One run at a time**, through a lock on `$XDG_RUNTIME_DIR/osdless.lock`, on top of ddcutil's own

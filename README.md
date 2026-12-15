@@ -65,6 +65,7 @@ osdless kvm usb-c --yes     # move the monitor's USB hub to the USB-C computer
 |---|---|
 | `--model MODEL`, `--serial SERIAL`, `--connector NAME`, `--bus N` | Choose the monitor when there's more than one |
 | `--untested MODEL` | Allow a change nobody has tried on this model yet |
+| `--require-usb VID[:PID]` | Write only while this USB device (hex, as `lsusb` prints it) is attached to this computer, such as a keyboard behind a KVM |
 | `--yes` | Confirm `kvm`, `input` and `oled clean` |
 | `--wait` | With `oled clean`, wait until cleaning ends |
 | `--output DIR` | With `report`, where to write the file |

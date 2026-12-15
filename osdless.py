@@ -971,6 +971,76 @@ class Ioav:
         raise ReadFailed(f"reading the capabilities at offset {offset} failed: {result}")
 
 
+# --- A USB device that must be attached --------------------------------------------------------
+
+
+def parse_usb_id(text: str) -> tuple[int, int | None]:
+    """VID or VID:PID, in hex, as `lsusb` prints them."""
+    match = re.fullmatch(r"([0-9a-fA-F]{1,4})(?::([0-9a-fA-F]{1,4}))?", text.strip())
+    if match is None:
+        raise Refused(f"--require-usb takes VID or VID:PID in hex, such as 31e3 or 31e3:1322, not {text!r}")
+    return int(match.group(1), 16), int(match.group(2), 16) if match.group(2) else None
+
+
+def usb_root() -> Path:
+    return Path(os.environ.get("OSDLESS_USB_ROOT") or "/sys/bus/usb/devices")
+
+
+def sysfs_usb_devices() -> list[tuple[int, int]]:
+    found = []
+    for device in sorted(usb_root().iterdir()):
+        try:
+            found.append((int((device / "idVendor").read_text(), 16), int((device / "idProduct").read_text(), 16)))
+        except (OSError, ValueError):
+            continue
+    return found
+
+
+def collect_usb_ids(node: object, found: list[tuple[int, int]]) -> None:
+    if isinstance(node, list):
+        for child in node:
+            collect_usb_ids(child, found)
+    elif isinstance(node, dict):
+        vendor, product = node.get("idVendor"), node.get("idProduct")
+        if isinstance(vendor, int) and isinstance(product, int):
+            found.append((vendor, product))
+        collect_usb_ids(node.get("IORegistryEntryChildren"), found)
+
+
+def ioreg_usb_devices() -> list[tuple[int, int]]:
+    argv = [shutil.which("ioreg") or "ioreg", "-a", "-l", "-p", "IOUSB"]
+    try:
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT_DETECT, check=False)
+    except subprocess.TimeoutExpired:
+        raise ReadFailed("ioreg timed out") from None
+    except OSError as exc:
+        raise ReadFailed(f"cannot run {argv[0]}: {exc}") from exc
+    if proc.returncode != 0:
+        raise ReadFailed(f"ioreg failed (exit {proc.returncode})")
+    try:
+        tree = plistlib.loads(proc.stdout)
+    except (ValueError, ExpatError) as exc:
+        raise ReadFailed(f"cannot read ioreg's output: {exc}") from exc
+    found: list[tuple[int, int]] = []
+    collect_usb_ids(tree, found)
+    return found
+
+
+def require_usb(spec: str) -> None:
+    """Refuses unless a USB device with this vendor (and product) is attached to this computer.
+
+    A KVM switch moves its USB devices along with the monitor, so a device behind it tells this computer
+    whether the monitor is its own to change.
+    """
+    vendor, product = parse_usb_id(spec)
+    try:
+        attached = ioreg_usb_devices() if MACOS else sysfs_usb_devices()
+    except (ReadFailed, OSError) as exc:
+        raise Refused(f"cannot tell whether USB device {spec} is attached ({exc}), so not writing") from exc
+    if not any(v == vendor and product in (None, p) for v, p in attached):
+        raise Refused(f"USB device {spec} is not attached to this computer, so not writing")
+
+
 # --- sysfs and choosing a monitor ---------------------------------------------------------------
 
 TRANSPORTS = {
@@ -2368,6 +2438,7 @@ GLOBAL_DEFAULTS: dict[str, Any] = {
     "bus": None,
     "json": False,
     "untested": None,
+    "require_usb": None,
 }
 
 
@@ -2387,6 +2458,12 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--connector", default=argparse.SUPPRESS, help="DRM connector, e.g. card1-DP-1 or DP-1")
     common.add_argument("--bus", type=int, default=argparse.SUPPRESS, help="I2C bus N, as in /dev/i2c-N")
     common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print one JSON document")
+    common.add_argument(
+        "--require-usb",
+        metavar="VID[:PID]",
+        default=argparse.SUPPRESS,
+        help="write only while this USB device (hex, as lsusb prints it) is attached to this computer",
+    )
     common.add_argument(
         "--untested",
         metavar="MODEL",
@@ -2449,6 +2526,10 @@ def preflight(args: argparse.Namespace) -> None:
         raise Refused(
             "--bus and --connector name Linux I2C buses and DRM connectors; on macOS, use --serial or --model"
         )
+    if args.require_usb is not None:
+        parse_usb_id(args.require_usb)
+        if args.writes:
+            require_usb(args.require_usb)
     feature: Feature | None = getattr(args, "feature", None)
     if MACOS and feature is not None and feature.write is Write.CLEAN:
         raise Refused("`oled clean` is not available on macOS: it needs a sleep inhibitor held for the whole run")

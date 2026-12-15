@@ -19,7 +19,8 @@ FAKE_IOREG = """
 import json, os, sys, time
 with open(os.environ["FAKE_HELPER_LOG"], "a") as f:
     f.write(json.dumps({"tool": "ioreg", "argv": sys.argv[1:], "pid": os.getpid(), "t": time.time()}) + "\\n")
-sys.stdout.buffer.write(open(os.environ["FAKE_IOREG_PLIST"], "rb").read())
+usb = "IOUSB" in sys.argv
+sys.stdout.buffer.write(open(os.environ["FAKE_IOREG_USB_PLIST" if usb else "FAKE_IOREG_PLIST"], "rb").read())
 """
 FAKE_SYSCTL = "print('Apple M4 Pro')\n"
 READ_COMMANDS = (("list",), ("status",), ("features",), ("get", "FD"), ("status", "--json"))
@@ -550,3 +551,33 @@ def test_iokit_that_cannot_load_is_a_read_failure(monkeypatch):
     monkeypatch.setattr(osdless.ctypes, "CDLL", missing)
     with pytest.raises(osdless.ReadFailed, match="cannot load IOKit"):
         osdless.IoKit()
+
+
+def usb_plist(mac: Mac, monkeypatch: pytest.MonkeyPatch, *devices: tuple[int, int]) -> None:
+    hub = {
+        "idVendor": 0x05E3,
+        "idProduct": 0x0610,
+        "IORegistryEntryChildren": [{"idVendor": vendor, "idProduct": product} for vendor, product in devices],
+    }
+    path = mac.rig.root / "usb.plist"
+    path.write_bytes(plistlib.dumps({"IORegistryEntryChildren": [hub]}))
+    monkeypatch.setenv("FAKE_IOREG_USB_PLIST", str(path))
+
+
+def test_require_usb_reads_the_usb_tree_from_ioreg_on_macos(mac, rig, monkeypatch):
+    usb_c(mac)
+    usb_plist(mac, monkeypatch, (0x31E3, 0x1322), (0x046D, 0xC548))
+    code, _, err = rig.run_cli("power", "standard", "--untested", "PG39WCDM", "--require-usb", "31e3:1322")
+    assert code == osdless.EXIT_OK, err
+    assert len(sets(mac)) == 1
+    assert any("IOUSB" in call for call in rig.helper_calls("ioreg"))
+
+
+def test_require_usb_refuses_on_macos_when_the_device_is_missing(mac, rig, monkeypatch):
+    usb_c(mac)
+    usb_plist(mac, monkeypatch, (0x046D, 0xC548))
+    code, _, err = rig.run_cli("power", "standard", "--untested", "PG39WCDM", "--require-usb", "31e3")
+    assert code == osdless.EXIT_REFUSED
+    assert "USB device 31e3 is not attached" in err
+    assert sets(mac) == []
+    assert mac.io.packets == [], "a refused write must not talk to the monitor"
