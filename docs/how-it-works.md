@@ -16,6 +16,13 @@ checks before a change, and what it reads and writes.
 - For `oled clean` only: `systemd-inhibit`, or KDE's `kde-inhibit` and `busctl`. For the journal
   lines of every write: `logger` (util-linux).
 
+On macOS osdless only reads, and the read path has not run on a real Mac yet:
+
+- A Mac with Apple Silicon. Intel Macs are not supported.
+- One external monitor (see [Choosing a monitor](#choosing-a-monitor)), with DDC/CI turned on in its OSD.
+- Python 3.11 or later. Nothing else: osdless reaches the monitor through IOKit with `ctypes`, and
+  finds it with `ioreg`, which macOS ships.
+
 ## Installing a copy you have read
 
 osdless writes to your monitor's registers, so run a copy you have read rather than whatever `main`
@@ -62,6 +69,18 @@ flowchart TD
     I --> J[journal line, then ddcutil setvcp]
     J --> K[read back after 200 ms: confirmed, or exit 4]
 ```
+
+### On macOS
+
+macOS has no ddcutil and no `/dev/i2c-N`. On Apple Silicon, the display coprocessor passes I2C
+through to the monitor with the private `IOAVServiceReadI2C` and `IOAVServiceWriteI2C` calls, which
+[m1ddc](https://github.com/waydabber/m1ddc) and
+[MonitorControl](https://github.com/MonitorControl/MonitorControl) use. osdless calls them through
+`ctypes` and frames the DDC/CI packets itself, as ddcutil does on Linux: a Get VCP request per code,
+and the capabilities string in 32-byte fragments until an empty one. Every reply's length, opcode,
+code or offset and checksum are checked. The framing, the 50 ms wait before a reply and the number
+of attempts follow m1ddc and MonitorControl; the code is osdless's own. From there, the capabilities
+parser, the profiles and every check below are the same as on Linux.
 
 ## Profiles
 
@@ -134,6 +153,13 @@ All five give **`asus-v2-gaming`**, which writes the settings in the table above
   expected to take that lock too.
 - **A journal line before and after every write**, under `journalctl -t osdless`, so a run killed
   between the write and its read-back still leaves a trace.
+- **macOS only reads.** A write command is refused before osdless looks for a monitor, and again in
+  front of the write path. Below that, the macOS transport can only frame a Get VCP or capabilities
+  request: there is no Set VCP (`0x03`) packet to send, and the call that puts bytes on the bus
+  checks the opcode once more. Reads keep the Linux rules: never a never-send code, one transaction
+  at a time, at least 50 ms between them, and at most 4 attempts per read. There is no ddcutil lock
+  on macOS, so osdless's own lock is the only one: quit MonitorControl, BetterDisplay, Lunar and the
+  like before a run.
 
 ## Pixel cleaning
 
@@ -165,6 +191,13 @@ but writes need it chosen by `--connector` or `--bus`. To pin your monitor, use 
 alias osd='osdless --serial <your serial>'
 ```
 
+On macOS, `--bus` and `--connector` do not apply, and `--serial` and `--model` work. The monitor's
+name and serial come from the EDID macOS keeps on its `IOMobileFramebufferShim`, and DDC/CI goes
+through a `DCPAVServiceProxy` whose `Location` is `External`. Nothing in the IORegistry links the
+two for certain (they meet only in a shared `dispext0`-style name, which osdless does not rely on),
+so osdless pairs them only when there is exactly one external display and one External proxy. With
+two monitors it refuses, says what it found, and `osdless list` still lists them.
+
 ## Output and exit codes
 
 `--json` prints exactly one document. `status` gives `display`, `profile` (with the reasons for it),
@@ -184,10 +217,13 @@ failure, a command line osdless cannot parse included, gives
 
 ## Privacy
 
-- **Nothing goes over the network.** osdless talks to ddcutil, sysfs, a few local tools and your disk.
+- **Nothing goes over the network.** osdless talks to ddcutil and sysfs (on macOS, IOKit), a few local
+  tools and your disk.
 - **What it reads:** the monitor through ddcutil (`detect`, `capabilities`, `getvcp`), the DRM
   connectors under `/sys/class/drm`, and for `oled clean` PowerDevil's list of inhibitions through
-  `busctl --user`.
+  `busctl --user`. On macOS: the external displays' framebuffers through `ioreg`, the
+  `DCPAVServiceProxy` services through IOKit, the monitor through IOAVService, and for `report`,
+  the macOS version and the chip (`sysctl machdep.cpu.brand_string`).
 - **What it writes:**
   - The capabilities cache, `$XDG_CACHE_HOME/osdless/caps-<maker>-<model>-<serial>-ff<firmware>-ef<0xEF>.json`,
     PG39WCDM only for now. It holds the serial number, so osdless creates its directory with mode
@@ -203,9 +239,9 @@ failure, a command line osdless cannot parse included, gives
 
 | Variable | Default | Effect |
 |---|---|---|
-| `XDG_CACHE_HOME` | `~/.cache` | Where the capabilities cache goes |
-| `XDG_STATE_HOME` | `~/.local/state` | Where `last-clean.json` goes |
-| `XDG_RUNTIME_DIR` | `/run/user/<uid>` | Where the lock goes |
+| `XDG_CACHE_HOME` | `~/.cache`; macOS: `~/Library/Caches` | Where the capabilities cache goes |
+| `XDG_STATE_HOME` | `~/.local/state`; macOS: `~/Library/Application Support` | Where `last-clean.json` goes |
+| `XDG_RUNTIME_DIR` | `/run/user/<uid>`; macOS: `$TMPDIR` | Where the lock goes |
 | `OSDLESS_DDCUTIL` | `ddcutil` on `PATH` | The ddcutil binary to run |
 | `OSDLESS_DRM_ROOT` | `/sys/class/drm` | Where to look for DRM connectors (for the tests) |
 | `OSDLESS_NO_SYSLOG` | unset | `1` skips the journal lines (for the tests) |
@@ -229,4 +265,7 @@ failure, a command line osdless cannot parse included, gives
 - Not supported on purpose: raw writes, brightness, resets, HDR and anti-flicker switches, OSD key
   presses, power off, firmware, lighting, and the monitor's USB HID interface, which also carries
   firmware-update commands.
-- Linux only.
+- macOS is read-only, and untested: the IOAVService read path was built from m1ddc, MonitorControl
+  and a read-only IORegistry capture of a PG39WCDM on USB-C to an M4 Pro, but has not talked to a
+  monitor yet. Only one external monitor at a time, Apple Silicon only, and Mac HDMI ports that go
+  through an MCDP29xx bridge (which m1ddc reaches at another chip address) are not handled.

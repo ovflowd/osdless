@@ -5,6 +5,10 @@
 - **"ddcutil detect failed (exit N: …)".** ddcutil itself failed, and its own message follows. An
   "unrecognized option" means a ddcutil older than 2.1, which does not know
   `--enable-cross-instance-locks`.
+- **On macOS, "osdless reads only with exactly one external display and one External
+  DCPAVServiceProxy".** osdless cannot yet tell which proxy belongs to which display, so it reads
+  only with one external monitor connected. **"osdless only reads on macOS for now"**: writes are
+  not implemented there yet.
 - **"N displays match".** Add `--serial`, `--model`, `--connector` or `--bus`; `osdless list` shows
   them all, with their serial numbers.
 - **"… is not in this monitor's capabilities".** The monitor does not list that code, bit or value,

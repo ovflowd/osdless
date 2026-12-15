@@ -8,6 +8,7 @@ saving, KVM and inputs.
 
 ASUS only makes an app for these settings on Windows. osdless reads and changes them through
 [ddcutil](https://www.ddcutil.com) and checks every change it makes. It's a single Python file.
+On a Mac with Apple Silicon it only reads them, for now.
 
 > [!WARNING]
 > osdless is built on reverse engineering ASUS's manufacturer-specific monitor settings, so a change
@@ -16,7 +17,8 @@ ASUS only makes an app for these settings on Windows. osdless reads and changes 
 
 ## What you need
 
-- Linux with [ddcutil](https://www.ddcutil.com) 2.1 or later
+- Linux with [ddcutil](https://www.ddcutil.com) 2.1 or later, or macOS on Apple Silicon (read-only,
+  untested)
 - Python 3.11 or later
 - DDC/CI turned on in the monitor's OSD
 
@@ -82,7 +84,8 @@ osdless kvm usb-c --yes     # move the monitor's USB hub to the USB-C computer
 | ProArt, other ASUS monitors and other brands | Read-only |
 
 Untested means osdless supports the monitor, but nobody has tried it there yet, so changes need
-`--untested <model>`. If you try one, please [report it](#reporting-a-monitor).
+`--untested <model>`. On macOS, osdless only reads any monitor, and that read path has not run on a
+real Mac yet. If you try one, please [report it](#reporting-a-monitor).
 [docs/supported-monitors.md](docs/supported-monitors.md) has the details per setting.
 
 ## How it works
@@ -110,6 +113,8 @@ Something not working? See [docs/troubleshooting.md](docs/troubleshooting.md).
   and [vdu_controls](https://github.com/digitaltrails/vdu_controls) for the standard settings in a GUI.
 - [AsusDisplay](https://github.com/KharalDipendra/Asus-Displaywidget-Linux) and
   [Sumi](https://github.com/Jenari-Dev/sumi), Linux GUIs for ASUS monitors.
+- [m1ddc](https://github.com/waydabber/m1ddc) and [MonitorControl](https://github.com/MonitorControl/MonitorControl),
+  whose DDC/CI over IOAVService showed how to reach a monitor from an Apple Silicon Mac.
 - [pg34ctl](https://github.com/Tiaxi/pg34ctl), [asus-pixel-cleaner](https://codeberg.org/beeb/asus-pixel-cleaner)
   and [display-toolkit](https://github.com/feffelicious/display-toolkit), whose notes on other models
   are cited in [docs/protocol.md](docs/protocol.md).

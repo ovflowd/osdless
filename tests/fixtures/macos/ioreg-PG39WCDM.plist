@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+  <dict>
+    <key>IONameMatched</key>
+    <string>disp0,t604x</string>
+    <key>IOObjectClass</key>
+    <string>IOMobileFramebufferShim</string>
+  </dict>
+  <dict>
+    <key>DisplayAttributes</key>
+    <dict>
+      <key>ProductAttributes</key>
+      <dict>
+        <key>AlphanumericSerialNumber</key>
+        <string>SYNTHETIC0001</string>
+        <key>LegacyManufacturerID</key>
+        <integer>1715</integer>
+        <key>ManufacturerID</key>
+        <string>AUS</string>
+        <key>ProductID</key>
+        <integer>14624</integer>
+        <key>ProductName</key>
+        <string>PG39WCDM</string>
+      </dict>
+    </dict>
+    <key>IONameMatched</key>
+    <string>dispext0,t604x</string>
+    <key>IOObjectClass</key>
+    <string>IOMobileFramebufferShim</string>
+    <key>Transport</key>
+    <dict>
+      <key>Downstream</key>
+      <string>DP</string>
+      <key>Upstream</key>
+      <string>DP</string>
+    </dict>
+    <key>external</key>
+    <true/>
+  </dict>
+  <dict>
+    <key>IONameMatched</key>
+    <string>dispext1,t604x</string>
+    <key>IOObjectClass</key>
+    <string>IOMobileFramebufferShim</string>
+    <key>external</key>
+    <true/>
+  </dict>
+</array>
+</plist>

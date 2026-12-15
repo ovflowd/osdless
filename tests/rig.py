@@ -138,6 +138,8 @@ class Rig:
             monkeypatch.setenv(name, value)
         for name, seconds in FAST.items():
             monkeypatch.setattr(osdless, name, seconds)
+        # The fakes here are Linux's; the macOS tests switch this on themselves.
+        monkeypatch.setattr(osdless, "MACOS", False)
         self.use("PG39WCDM")
 
     def _script(self, path: Path, body: str) -> None:

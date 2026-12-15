@@ -7,17 +7,21 @@
 
 osdless reads any DDC/CI monitor. It writes only a short, reviewed list of ASUS settings, and only to
 a monitor whose own replies identify it as an ASUS gaming monitor with VCP table v2: one bit or one
-listed value at a time, based on a fresh read, with a read-back after every write.
+listed value at a time, based on a fresh read, with a read-back after every write. On macOS (Apple
+Silicon) it only reads, through the IOAVService calls instead of ddcutil.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import fcntl
 import hashlib
 import json
 import os
+import platform
+import plistlib
 import re
 import shutil
 import signal
@@ -31,6 +35,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any, NoReturn, TypeGuard
+from xml.parsers.expat import ExpatError
 
 __version__ = "0.1.0"
 
@@ -91,6 +96,37 @@ TIMEOUT_GET_BASE = 10.0
 TIMEOUT_GET_PER_CODE = 2.0
 TIMEOUT_SET = 10.0
 TIMEOUT_VERSION = 10.0
+
+MACOS = sys.platform == "darwin"
+MACOS_READ_ONLY = (
+    "osdless only reads on macOS for now: writes there wait until `osdless report` has proven the read path "
+    "on a real Mac"
+)
+# DDC/CI framing on macOS, where osdless frames the packets itself (ddcutil does it on Linux). The DDC/CI
+# chip answers at 7-bit address 0x37 (0x6E on the wire), the host writes as 0x51 and replies come from 0x50.
+DDC_CHIP = 0x37
+DDC_DEST = 0x6E
+DDC_HOST = 0x51
+DDC_REPLY_SEED = 0x50
+GET_VCP = 0x01
+GET_VCP_REPLY = 0x02
+CAPS_REQUEST = 0xF3
+CAPS_REPLY = 0xE3
+# The only requests osdless builds on macOS. Set VCP (0x03) is left out on purpose: writes are not
+# implemented there, so no such packet can be put together.
+IOAV_REQUESTS = frozenset({GET_VCP, CAPS_REQUEST})
+GET_VCP_REPLY_SIZE = 11
+# Source, length, opcode, a 16-bit offset, up to 32 bytes of capabilities and a checksum.
+CAPS_REPLY_SIZE = 38
+# DDC/CI asks for 40 ms before a Get VCP reply and 50 ms before a capabilities reply; m1ddc found 10 ms
+# returned empty replies. m1ddc and MonitorControl both try a read 4 or 5 times.
+IOAV_REPLY_WAIT = 0.05
+IOAV_ATTEMPTS = 4
+# Far longer than any capabilities string seen, so a monitor that never sends the empty last fragment
+# cannot keep osdless reading.
+CAPS_MAX_LENGTH = 4096
+MACOS_DIRS = {"XDG_CACHE_HOME": "Library/Caches", "XDG_STATE_HOME": "Library/Application Support"}
+
 CLEAN_GUARD = 20 * 3600
 POLL_INTERVAL = 30.0
 WAIT_CAP = 10 * 60
@@ -272,7 +308,8 @@ class WriteResult:
 
 @dataclass(frozen=True)
 class Display:
-    bus: int
+    # None on macOS, where there is no I2C bus to name.
+    bus: int | None
     connector: str
     mfg: str
     model: str
@@ -614,6 +651,301 @@ class Ddcutil:
         return proc.returncode, proc.stdout
 
 
+# --- macOS: DDC/CI through IOAVService -----------------------------------------------------------
+#
+# Apple Silicon has no /dev/i2c-N, but its display coprocessor passes I2C to the display through the
+# private IOAVService calls. m1ddc (https://github.com/waydabber/m1ddc) and MonitorControl's Arm64DDC
+# (https://github.com/MonitorControl/MonitorControl), both MIT-licensed, showed how; the framing, waits
+# and retries below are reimplemented from them, not copied.
+
+UNSUPPORTED = "Unsupported feature code"
+
+
+def ddc_checksum(seed: int, data: bytes) -> int:
+    for byte in data:
+        seed ^= byte
+    return seed
+
+
+def ddc_request(payload: bytes) -> bytes:
+    """Frames a Get VCP or capabilities request for IOAVServiceWriteI2C, and refuses to frame anything else."""
+    if not payload or payload[0] not in IOAV_REQUESTS:
+        what = f"0x{payload[0]:02X}" if payload else "an empty request"
+        raise Refused(f"osdless does not send DDC/CI {what} on macOS")
+    if payload[0] == GET_VCP and (len(payload) != 2 or payload[1] in NEVER_SEND):
+        raise Refused(f"osdless does not send Get VCP {payload[1:].hex(' ')} on macOS")
+    body = bytes([0x80 | len(payload), *payload])
+    # The chip and host addresses go on the wire through the call's arguments, but count in the checksum.
+    return body + bytes([ddc_checksum(DDC_DEST ^ DDC_HOST, body)])
+
+
+def vcp_reply(data: bytes | None, code: int) -> Reading | str:
+    """Checks a Get VCP reply, 6E 88 02 <result> <code> <type> <mh> <ml> <sh> <sl> <checksum>."""
+    if not data or not any(data):
+        return "no reply"
+    if len(data) < GET_VCP_REPLY_SIZE:
+        return "short reply"
+    reply = data[:GET_VCP_REPLY_SIZE]
+    if reply[0] != DDC_DEST or reply[1] != 0x88 or reply[2] != GET_VCP_REPLY:
+        return "not a Get VCP reply"
+    if ddc_checksum(DDC_REPLY_SEED, reply[:-1]) != reply[-1]:
+        return "bad checksum"
+    if reply[4] != code:
+        return f"a reply for 0x{reply[4]:02X}"
+    if reply[3] == 0x01:
+        return UNSUPPORTED
+    if reply[3] != 0x00:
+        return f"result code 0x{reply[3]:02X}"
+    return Reading(code, reply[6], reply[7], reply[8], reply[9])
+
+
+def caps_reply(data: bytes | None, offset: int) -> bytes | str:
+    """Checks a capabilities reply, 6E <0x80 | length> E3 <offset> <fragment> <checksum>, and returns the fragment."""
+    if not data or not any(data):
+        return "no reply"
+    length = data[1] & 0x7F if len(data) > 1 else 0
+    if data[0] != DDC_DEST or not data[1] & 0x80 or length < 3 or len(data) < length + 3:
+        return "not a capabilities reply"
+    reply = data[: length + 3]
+    if reply[2] != CAPS_REPLY:
+        return "not a capabilities reply"
+    if ddc_checksum(DDC_REPLY_SEED, reply[:-1]) != reply[-1]:
+        return "bad checksum"
+    if reply[3] << 8 | reply[4] != offset:
+        return f"a reply for offset {reply[3] << 8 | reply[4]}"
+    return reply[5:-1]
+
+
+class IoKit:
+    """IOKit through ctypes: the public calls that find the DCPAVServiceProxy services, and the private
+    IOAVService calls that reach the display's DDC/CI chip. Only built on macOS."""
+
+    UTF8 = 0x08000100
+
+    def __init__(self) -> None:
+        try:
+            iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+            cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        except OSError as exc:
+            raise ReadFailed(f"cannot load IOKit: {exc}") from exc
+        ptr, u32 = ctypes.c_void_p, ctypes.c_uint32
+        self.cf_string = self._bind(cf, "CFStringCreateWithCString", ptr, ptr, ctypes.c_char_p, u32)
+        self.cf_string_text = self._bind(
+            cf, "CFStringGetCString", ctypes.c_bool, ptr, ctypes.c_char_p, ctypes.c_long, u32
+        )
+        self.cf_type_id = self._bind(cf, "CFGetTypeID", ctypes.c_ulong, ptr)
+        self.cf_string_type_id = self._bind(cf, "CFStringGetTypeID", ctypes.c_ulong)
+        self.cf_release = self._bind(cf, "CFRelease", None, ptr)
+        self.matching = self._bind(iokit, "IOServiceMatching", ptr, ctypes.c_char_p)
+        self.matching_services = self._bind(
+            iokit, "IOServiceGetMatchingServices", ctypes.c_int, u32, ptr, ctypes.POINTER(u32)
+        )
+        self.iterator_next = self._bind(iokit, "IOIteratorNext", u32, u32)
+        self.object_release = self._bind(iokit, "IOObjectRelease", ctypes.c_int, u32)
+        self.property = self._bind(iokit, "IORegistryEntryCreateCFProperty", ptr, u32, ptr, ptr, u32)
+        self.av_service = self._bind(iokit, "IOAVServiceCreateWithService", ptr, ptr, u32)
+        self.av_read = self._bind(iokit, "IOAVServiceReadI2C", ctypes.c_int, ptr, u32, u32, ptr, u32)
+        self.av_write = self._bind(iokit, "IOAVServiceWriteI2C", ctypes.c_int, ptr, u32, u32, ptr, u32)
+        # Proxies with an IOAVService on them stay retained for the life of the process.
+        self.proxies: list[int] = []
+
+    @staticmethod
+    def _bind(library: ctypes.CDLL, name: str, restype: Any, *argtypes: Any) -> Any:
+        function = getattr(library, name)
+        function.restype = restype
+        function.argtypes = list(argtypes)
+        return function
+
+    def external_services(self) -> list[int]:
+        """An IOAVService on every DCPAVServiceProxy whose Location is External."""
+        iterator = ctypes.c_uint32()
+        # IOServiceGetMatchingServices takes over the matching dictionary, so it is not released here.
+        status = self.matching_services(0, self.matching(b"DCPAVServiceProxy"), ctypes.byref(iterator))
+        if status != 0:
+            raise ReadFailed(f"IOServiceGetMatchingServices failed (0x{status & 0xFFFFFFFF:08X})")
+        key = self.cf_string(None, b"Location", self.UTF8)
+        services: list[int] = []
+        try:
+            while proxy := self.iterator_next(iterator.value):
+                if self._string(proxy, key) != "External":
+                    self.object_release(proxy)
+                    continue
+                service = self.av_service(None, proxy)
+                if not service:
+                    self.object_release(proxy)
+                    raise ReadFailed("IOAVServiceCreateWithService failed on an External DCPAVServiceProxy")
+                self.proxies.append(proxy)
+                services.append(service)
+        finally:
+            self.cf_release(key)
+            self.object_release(iterator.value)
+        return services
+
+    def _string(self, entry: int, key: int) -> str | None:
+        value = self.property(entry, key, None, 0)
+        if not value:
+            return None
+        try:
+            if self.cf_type_id(value) != self.cf_string_type_id():
+                return None
+            text = ctypes.create_string_buffer(64)
+            return text.value.decode() if self.cf_string_text(value, text, len(text), self.UTF8) else None
+        finally:
+            self.cf_release(value)
+
+    def write_i2c(self, service: int, packet: bytes) -> int:
+        # The last check before the bus, behind ddc_request's: only its two kinds of request get here.
+        if len(packet) < 2 or packet[1] not in IOAV_REQUESTS:
+            raise Refused(f"osdless does not send {packet.hex(' ')} on macOS")
+        data = ctypes.create_string_buffer(packet, len(packet))
+        status: int = self.av_write(service, DDC_CHIP, DDC_HOST, data, len(packet))
+        return status
+
+    def read_i2c(self, service: int, size: int) -> tuple[int, bytes]:
+        data = ctypes.create_string_buffer(size)
+        status: int = self.av_read(service, DDC_CHIP, DDC_HOST, data, size)
+        return status, data.raw
+
+
+@dataclass(frozen=True)
+class Framebuffer:
+    display: Display
+    transport: str | None
+
+
+def parse_framebuffers(nodes: object) -> list[Framebuffer]:
+    """The external displays in `ioreg -a` output for IOMobileFramebufferShim, from their EDID's attributes."""
+    found = []
+    for node in nodes if isinstance(nodes, list) else []:
+        # The built-in panel's framebuffer has no `external`, and an unused one no DisplayAttributes.
+        if not isinstance(node, dict) or node.get("external") is not True:
+            continue
+        attributes = node.get("DisplayAttributes")
+        product = attributes.get("ProductAttributes") if isinstance(attributes, dict) else None
+        if not isinstance(product, dict) or not product.get("ManufacturerID"):
+            continue
+        transport = node.get("Transport")
+        downstream = str(transport.get("Downstream", "")) if isinstance(transport, dict) else ""
+        display = Display(
+            None,
+            str(node.get("IONameMatched", "")).split(",", 1)[0],
+            str(product["ManufacturerID"]),
+            str(product.get("ProductName", "")),
+            str(product.get("AlphanumericSerialNumber", "")),
+        )
+        found.append(Framebuffer(display, TRANSPORTS.get(downstream, downstream) or None))
+    return found
+
+
+def ioreg_framebuffers() -> list[Framebuffer]:
+    argv = [shutil.which("ioreg") or "ioreg", "-a", "-l", "-r", "-d", "1", "-c", "IOMobileFramebufferShim"]
+    try:
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT_DETECT, check=False)
+    except subprocess.TimeoutExpired:
+        raise ReadFailed("ioreg timed out") from None
+    except OSError as exc:
+        raise ReadFailed(f"cannot run {argv[0]}: {exc}") from exc
+    if proc.returncode != 0:
+        raise ReadFailed(f"ioreg failed (exit {proc.returncode})")
+    try:
+        nodes = plistlib.loads(proc.stdout) if proc.stdout.strip() else []
+    except (ValueError, ExpatError) as exc:
+        raise ReadFailed(f"cannot read ioreg's output: {exc}") from exc
+    framebuffers = parse_framebuffers(nodes)
+    if not framebuffers:
+        raise ReadFailed("macOS lists no external display; is the monitor on and connected?")
+    return framebuffers
+
+
+class Ioav:
+    """Reads a monitor over DDC/CI through IOAVService, one transaction at a time, and never writes to it.
+
+    It frames only Get VCP and capabilities requests (see ddc_request), so a Set VCP packet cannot be built.
+    """
+
+    name = "IOAVService"
+
+    def __init__(self) -> None:
+        self._io: IoKit | None = None
+        self._service: int | None = None
+        self._last_end = 0.0
+        self.framebuffer: Framebuffer | None = None
+        self.pairing = ""
+
+    @property
+    def io(self) -> IoKit:
+        if self._io is None:
+            self._io = IoKit()
+        return self._io
+
+    def paired(self) -> Display:
+        framebuffers = ioreg_framebuffers()
+        services = self.io.external_services()
+        # The IORegistry shows no certain link from a display's framebuffer to its DCPAVServiceProxy, so
+        # osdless pairs them only when there is nothing to choose between.
+        if len(framebuffers) != 1 or len(services) != 1:
+            models = ", ".join(framebuffer.display.model for framebuffer in framebuffers)
+            raise Refused(
+                "on macOS osdless reads only with exactly one external display and one External "
+                "DCPAVServiceProxy, since it cannot yet tell which proxy belongs to which display; found "
+                f"{len(framebuffers)} displays ({models}) and {len(services)} proxies"
+            )
+        self._service, self.framebuffer = services[0], framebuffers[0]
+        display = self.framebuffer.display
+        self.pairing = (
+            f"{display.connector or 'the only external framebuffer'} with the only External DCPAVServiceProxy"
+        )
+        return display
+
+    def _transact(self, payload: bytes, size: int) -> bytes | None:
+        packet = ddc_request(payload)
+        if self._service is None:
+            raise Refused("the monitor has not been paired with its DCPAVServiceProxy")
+        wait = MIN_GAP - (time.monotonic() - self._last_end)
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            if self.io.write_i2c(self._service, packet) != 0:
+                return None
+            time.sleep(IOAV_REPLY_WAIT)
+            status, data = self.io.read_i2c(self._service, size)
+        finally:
+            self._last_end = time.monotonic()
+        return data if status == 0 else None
+
+    def get(self, code: int) -> Reading | str:
+        result: Reading | str = "no reply"
+        deadline = time.monotonic() + TIMEOUT_GET_BASE
+        for _ in range(IOAV_ATTEMPTS):
+            result = vcp_reply(self._transact(bytes([GET_VCP, code]), GET_VCP_REPLY_SIZE), code)
+            if isinstance(result, Reading) or result == UNSUPPORTED or time.monotonic() > deadline:
+                break
+        return result
+
+    def getvcp(self, codes: list[int]) -> dict[int, Reading | str]:
+        return {code: self.get(code) for code in codes}
+
+    def capabilities(self) -> str:
+        data = b""
+        deadline = time.monotonic() + TIMEOUT_CAPS
+        while fragment := self._caps_fragment(len(data), deadline):
+            data += fragment
+            if len(data) > CAPS_MAX_LENGTH:
+                raise ReadFailed(f"the capabilities string runs past {CAPS_MAX_LENGTH} bytes")
+        return data.rstrip(b"\0").decode("ascii", errors="replace").strip()
+
+    def _caps_fragment(self, offset: int, deadline: float) -> bytes:
+        result: bytes | str = "no reply"
+        for _ in range(IOAV_ATTEMPTS):
+            if time.monotonic() > deadline:
+                raise ReadFailed("reading the capabilities timed out")
+            request = bytes([CAPS_REQUEST, offset >> 8, offset & 0xFF])
+            result = caps_reply(self._transact(request, CAPS_REPLY_SIZE), offset)
+            if isinstance(result, bytes):
+                return result
+        raise ReadFailed(f"reading the capabilities at offset {offset} failed: {result}")
+
+
 # --- sysfs and choosing a monitor ---------------------------------------------------------------
 
 TRANSPORTS = {
@@ -742,13 +1074,18 @@ def select(displays: list[Display], selector: Selector, drm: DrmMap) -> Display:
 
 
 def runtime_dir() -> Path:
-    return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    if os.environ.get("XDG_RUNTIME_DIR"):
+        return Path(os.environ["XDG_RUNTIME_DIR"])
+    # macOS has no /run/user; its $TMPDIR is already private to the user.
+    if MACOS:
+        return Path(os.environ.get("TMPDIR") or "/tmp")
+    return Path(f"/run/user/{os.getuid()}")
 
 
 def xdg_dir(variable: str, fallback: str) -> Path:
     value = os.environ.get(variable, "")
     # The XDG spec says relative values are invalid and must be ignored.
-    base = Path(value) if os.path.isabs(value) else Path.home() / fallback
+    base = Path(value) if os.path.isabs(value) else Path.home() / (MACOS_DIRS[variable] if MACOS else fallback)
     return base / "osdless"
 
 
@@ -894,7 +1231,7 @@ def choose_profile(display: Display, caps: Caps, ef: Reading | str | None) -> tu
 
 
 class Monitor:
-    def __init__(self, ddc: Ddcutil, selector: Selector | None = None, untested: str | None = None) -> None:
+    def __init__(self, ddc: Ddcutil | Ioav, selector: Selector | None = None, untested: str | None = None) -> None:
         self.ddc = ddc
         self.selector = selector or Selector()
         self.untested = untested
@@ -937,13 +1274,18 @@ class Monitor:
         return self.caps
 
     def identify(self) -> None:
-        drm = map_connectors()
-        display = select(detect_displays(self.ddc), self.selector, drm)
-        link = drm.links.get(display.bus)
-        ddc_of = None if link else drm.dp_ddc.get(display.bus)
-        sysfs = link.connector if link else ddc_of
-        if sysfs is not None and display.connector and display.connector != sysfs:
-            raise Refused(f"ddcutil puts i2c-{display.bus} on {display.connector}, sysfs on {sysfs}")
+        link: Link | None = None
+        ddc_of: str | None = None
+        if isinstance(self.ddc, Ioav):
+            display = select([self.ddc.paired()], self.selector, DrmMap({}, {}))
+        else:
+            drm = map_connectors()
+            display = select(detect_displays(self.ddc), self.selector, drm)
+            link = drm.links.get(display.bus)
+            ddc_of = None if link else drm.dp_ddc.get(display.bus)
+            sysfs = link.connector if link else ddc_of
+            if sysfs is not None and display.connector and display.connector != sysfs:
+                raise Refused(f"ddcutil puts i2c-{display.bus} on {display.connector}, sysfs on {sysfs}")
         if self.untested is not None and self.untested.upper() != display.model.upper():
             raise Refused(f"--untested names {self.untested}, but the chosen monitor is a {display.model}")
         self.display, self.link, self.ddc_of = display, link, ddc_of
@@ -986,6 +1328,8 @@ class Monitor:
         return xdg_dir("XDG_CACHE_HOME", ".cache") / f"{safe_name(name)}.json"
 
     def read_live_caps(self) -> Caps:
+        if isinstance(self.ddc, Ioav):
+            return parse_caps(self.ddc.capabilities())
         # ddcutil's own cache is keyed without the firmware version, so a miss in osdless's cache
         # (new firmware or VCP table) must not be answered from it.
         status, output = self.ddc.run(
@@ -1003,7 +1347,7 @@ class Monitor:
     def _check_read(self, code: int, bootstrap: bool) -> None:
         if code in NEVER_SEND:
             raise Refused(f"0x{code:02X} is on the never-send list")
-        if self.bus is None:
+        if self.display is None:
             raise Refused("the monitor has not been identified")
         if bootstrap:
             if code not in BOOTSTRAP:
@@ -1016,6 +1360,8 @@ class Monitor:
             return {}
         for code in codes:
             self._check_read(code, bootstrap)
+        if isinstance(self.ddc, Ioav):
+            return self.ddc.getvcp(codes)
         status, output = self.ddc.run(
             "getvcp",
             ["--bus", str(self.bus), "--verbose", *(f"0x{code:02X}" for code in codes)],
@@ -1118,6 +1464,8 @@ class Monitor:
         code = feature.code
         if not self.profile.writes:
             return Availability("unavailable", f"read-only: {self.reasons[-1]}", ())
+        if isinstance(self.ddc, Ioav):
+            return Availability("unavailable", MACOS_READ_ONLY, ())
         if self.link is None:
             return Availability("unavailable", self.unmapped(), ())
         if self.write_block:
@@ -1173,6 +1521,8 @@ class Monitor:
         code = feature.code
         if code in NEVER_WRITE:
             raise Refused(f"0x{code:02X} is never written by osdless")
+        if isinstance(self.ddc, Ioav):
+            raise Refused(MACOS_READ_ONLY)
         if not self.profile.writes:
             model = self.display.model if self.display else "monitor"
             raise Refused(f"this {model} is read-only for osdless: {self.reasons[-1]}")
@@ -1233,6 +1583,8 @@ class Monitor:
 
     def set_value(self, feature: Feature, value: int, what: str) -> int | None:
         """The only path to setvcp. Returns ddcutil's exit status, None on a timeout."""
+        if isinstance(self.ddc, Ioav):
+            raise Refused(MACOS_READ_ONLY)
         code = feature.code
         old = self._fresh.pop(code, None)
         if old is None:
@@ -1485,6 +1837,12 @@ def release_inhibitors(holders: list[tuple[str, subprocess.Popen[bytes]]]) -> No
 # --- Commands ----------------------------------------------------------------------------------
 
 
+def transport_of(mon: Monitor) -> str | None:
+    if isinstance(mon.ddc, Ioav):
+        return mon.ddc.framebuffer.transport if mon.ddc.framebuffer else None
+    return mon.link.transport if mon.link else None
+
+
 def display_json(mon: Monitor) -> dict[str, Any]:
     display = mon.need_display()
     return {
@@ -1493,7 +1851,7 @@ def display_json(mon: Monitor) -> dict[str, Any]:
         "serial": display.serial,
         "bus": display.bus,
         "connector": mon.link.connector if mon.link else display.connector or mon.ddc_of or "",
-        "transport": mon.link.transport if mon.link else None,
+        "transport": transport_of(mon),
     }
 
 
@@ -1511,9 +1869,14 @@ def location(link: Link | None, ddc_of: str | None) -> str:
 
 def heading(mon: Monitor) -> list[str]:
     display = mon.need_display()
-    where = location(mon.link, mon.ddc_of)
-    lines = [f"{display.name()} on /dev/i2c-{display.bus} ({where}); capabilities {mon.caps_source}"]
-    if mon.profile.writes:
+    if isinstance(mon.ddc, Ioav):
+        where = f"{display.connector} ({transport_of(mon) or 'link unknown'}, through IOAVService)"
+    else:
+        where = f"/dev/i2c-{display.bus} ({location(mon.link, mon.ddc_of)})"
+    lines = [f"{display.name()} on {where}; capabilities {mon.caps_source}"]
+    if mon.profile.writes and isinstance(mon.ddc, Ioav):
+        lines.append(f"profile {mon.profile.name}: {MACOS_READ_ONLY}")
+    elif mon.profile.writes:
         lines.append(f"profile {mon.profile.name}: writes the settings `osdless features` lists")
     else:
         lines.append(f"profile {mon.profile.name}: {mon.reasons[-1]}")
@@ -1532,7 +1895,29 @@ def feature_json(feature: Feature, availability: Availability) -> dict[str, Any]
     }
 
 
+def list_macos(args: argparse.Namespace) -> int:
+    rows = []
+    lines = []
+    for framebuffer in ioreg_framebuffers():
+        display = framebuffer.display
+        rows.append(
+            {
+                "mfg": display.mfg,
+                "model": display.model,
+                "serial": display.serial,
+                "bus": None,
+                "connector": display.connector,
+                "transport": framebuffer.transport,
+            }
+        )
+        lines.append(f"{display.name()} ({display.connector}, {framebuffer.transport or 'link unknown'}: read-only)")
+    print(json.dumps({"displays": rows}, indent=2) if args.json else "\n".join(lines))
+    return EXIT_OK
+
+
 def cmd_list(mon: Monitor, args: argparse.Namespace) -> int:
+    if isinstance(mon.ddc, Ioav):
+        return list_macos(args)
     drm = map_connectors()
     displays = detect_displays(mon.ddc)
     rows = []
@@ -1673,6 +2058,22 @@ def file_sha256() -> str:
     return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 
+def mac_chip() -> str:
+    sysctl = shutil.which("sysctl") or "sysctl"
+    try:
+        proc = subprocess.run(
+            [sysctl, "-n", "machdep.cpu.brand_string"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return platform.machine() or "unknown"
+    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else platform.machine() or "unknown"
+
+
 def gpu_driver(link: Link | None) -> str | None:
     if link is None:
         return None
@@ -1701,13 +2102,24 @@ def cmd_report(mon: Monitor, args: argparse.Namespace) -> int:
     registers = {f"{code:02X}": [r.cur, r.max] for code, r in readings.items() if isinstance(r, Reading)}
     errors = {f"{code:02X}": r for code, r in readings.items() if not isinstance(r, Reading)}
     features = [feature_json(feature, mon.availability(feature)) for feature in FEATURES]
-    system = {
-        "kernel": os.uname().release,
-        "gpu_driver": gpu_driver(mon.link),
-        "transport": mon.link.transport if mon.link else None,
-    }
     sha256 = file_sha256()
-    ddcutil = mon.ddc.version()
+    if isinstance(mon.ddc, Ioav):
+        system: dict[str, Any] = {
+            "backend": mon.ddc.name,
+            "macos": platform.mac_ver()[0] or "unknown",
+            "chip": mac_chip(),
+            "kernel": os.uname().release,
+            "transport": transport_of(mon),
+            "pairing": mon.ddc.pairing,
+        }
+        ddcutil = None
+    else:
+        system = {
+            "kernel": os.uname().release,
+            "gpu_driver": gpu_driver(mon.link),
+            "transport": mon.link.transport if mon.link else None,
+        }
+        ddcutil = mon.ddc.version()
     document = {
         "schema": REPORT_SCHEMA,
         "osdless": {"version": __version__, "sha256": sha256},
@@ -1731,8 +2143,12 @@ def cmd_report(mon: Monitor, args: argparse.Namespace) -> int:
         return EXIT_OK
     print(f"# osdless report: {display.mfg} {display.model}\n")
     print(f"- osdless {__version__}, sha256 {sha256[:16]}")
-    print(f"- ddcutil {ddcutil}, kernel {system['kernel']}, GPU driver {system['gpu_driver'] or 'unknown'}")
-    print(f"- connection: {mon.link.transport if mon.link else location(None, mon.ddc_of)}")
+    if isinstance(mon.ddc, Ioav):
+        print(f"- {mon.ddc.name} on macOS {system['macos']}, {system['chip']}, kernel {system['kernel']}")
+        print(f"- connection: {system['transport'] or 'unknown'}, pairing {mon.ddc.pairing}")
+    else:
+        print(f"- ddcutil {ddcutil}, kernel {system['kernel']}, GPU driver {system['gpu_driver'] or 'unknown'}")
+        print(f"- connection: {mon.link.transport if mon.link else location(None, mon.ddc_of)}")
     print(f"- capabilities: MCCS {caps.mccs_version or 'unknown'}, {len(caps.vcp)} codes")
     print(f"- read: {len(registers)} codes, {len(errors)} failed")
     print(f"- profile: {mon.profile.name} ({'writes' if mon.profile.writes else 'read-only'})")
@@ -1970,6 +2386,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def preflight(args: argparse.Namespace) -> None:
     """Policy checks that need no lock and no DDC traffic."""
+    if MACOS and args.writes:
+        raise Refused(MACOS_READ_ONLY)
+    if MACOS and (args.bus is not None or args.connector is not None):
+        raise Refused(
+            "--bus and --connector name Linux I2C buses and DRM connectors; on macOS, use --serial or --model"
+        )
     feature: Feature | None = getattr(args, "feature", None)
     if feature is not None and feature.warning:
         warn(feature.warning)
@@ -2005,7 +2427,8 @@ def main(argv: list[str] | None = None) -> int:
         preflight(args)
         lock = acquire_lock()
         handler: Handler = args.handler
-        return handler(Monitor(Ddcutil(writes=args.writes), selector, args.untested), args)
+        backend = Ioav() if MACOS else Ddcutil(writes=args.writes)
+        return handler(Monitor(backend, selector, args.untested), args)
     except Failure as exc:
         return failed(exc, args.json)
     except KeyboardInterrupt:

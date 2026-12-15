@@ -50,3 +50,7 @@ which model. Not in the table? Run `osdless features`: it says what your monitor
   dock: before a write over DisplayPort, osdless reads the monitor's own input (`0x60`), and
   anything but a DisplayPort input needs `--untested`. A monitor on the separate `ddc` adapter of a
   DisplayPort connector, as through a passive DisplayPort-to-HDMI adapter on amdgpu, is only read.
+- **macOS** (Apple Silicon) is read-only on every model: `list`, `status`, `features`, `get` and
+  `report` read through IOAVService instead of ddcutil, and every write is refused. All of it is
+  UNTESTED: it has not run against a real monitor yet. A `report` from a Mac, with its `system`
+  block (macOS version, chip, connection and pairing), is what will mark it tested.

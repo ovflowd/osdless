@@ -18,6 +18,8 @@ The tests need no monitor and no ddcutil, and take about two minutes. They run o
 fake ddcutil (`tests/fake_ddcutil.py`) that replays a monitor from `tests/fixtures/`, with fake
 inhibitors, a fake `logger` and a fake DRM tree, and `PATH` holds only those fakes. The fake keeps
 its own list of codes osdless must never send, so a mistake in osdless's lists cannot hide there too.
+The macOS tests replace IOKit with a fake (`tests/fake_ioav.py`) and `ioreg` with a script that
+prints a fixture from `tests/fixtures/macos/`, so they run on Linux too.
 
 To check your change against your own monitor, read-only:
 
@@ -29,7 +31,7 @@ OSDLESS_REAL_MONITOR=1 uv run pytest tests/test_real_monitor.py
 
 - Ruff formats and lints, with the settings in `pyproject.toml` (120 columns). CI checks both.
 - A comment says why, not what. Do not restate the code.
-- Standard library only. The single file has to run with nothing but Python and ddcutil.
+- Standard library only. The single file has to run with nothing but Python, plus ddcutil on Linux.
 - Type hints on every function, `test_*` functions excepted.
 - Commit messages are an imperative sentence with a type, as in `fix: keep the cache directory
   private`, and the body says why.
