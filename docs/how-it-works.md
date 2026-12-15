@@ -143,8 +143,10 @@ All five give **`asus-v2-gaming`**, which writes the settings in the table above
   write never starts from an old one.
 - **One bit at a time.** A toggle changes exactly its own bit and keeps the others. A value above
   `0xFF` is only sent to carry `0xFD`'s high byte through unchanged.
-- **Read-back.** osdless reads the register 200 ms after a write. It sends a setting once more only
-  when the read-back still shows the old value; any other read-back stops with exit 4. `kvm` and
+- **Read-back.** osdless reads the register 200 ms after a write. A read-back that gets no answer is
+  read again every 0.5 s for up to 10 s, since some monitors go quiet for a while after a write. It
+  sends a setting once more only when the read-back still shows the old value; any other read-back,
+  or none within 10 s, stops with exit 4. `kvm` and
   `input` are read back after 2 s and never sent twice, since the switch may still be in progress.
 - **A USB device that must be attached, if you ask.** `--require-usb VID[:PID]` refuses a write unless
   that USB device is attached to this computer (`/sys/bus/usb/devices` on Linux, `ioreg -p IOUSB` on

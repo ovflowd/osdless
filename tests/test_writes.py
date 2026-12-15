@@ -180,8 +180,14 @@ def test_failed_read_back_is_read_again_not_written_again(rig):
     assert rig.writes() == [(0xFD, 0x69)]
 
 
-def test_read_back_failing_twice_exits_4_without_a_blind_retry(rig):
-    rig.set_state(fail_read_numbers={"FD": [2, 3]})
+def test_read_back_silent_for_a_while_is_polled_not_written_again(rig):
+    rig.set_state(fail_read_numbers={"FD": [2, 3, 4]})
+    assert rig.run_cli("oled", "uniform", "on")[0] == osdless.EXIT_OK
+    assert rig.writes() == [(0xFD, 0x69)]
+
+
+def test_read_back_failing_for_the_whole_window_exits_4_without_a_blind_retry(rig):
+    rig.set_state(fail_read_numbers={"FD": list(range(2, 1000))})
     code, _, err = rig.run_cli("oled", "uniform", "on")
     assert code == osdless.EXIT_WRITE_UNCONFIRMED
     assert rig.writes() == [(0xFD, 0x69)]

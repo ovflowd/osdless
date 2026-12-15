@@ -256,6 +256,15 @@ def test_a_write_on_macos_is_read_back_and_a_change_that_never_happened_is_repor
     assert len(sets(mac)) == 2, "one retry while the read-back still shows the old value"
 
 
+def test_a_monitor_silent_after_a_write_on_macos_is_polled_until_it_answers(mac, rig):
+    usb_c(mac)
+    mac.io.silent_after_set = 0.25
+    code, _, err = rig.run_cli("power", "standard", "--untested", "PG39WCDM")
+    assert code == osdless.EXIT_OK, err
+    assert len(sets(mac)) == 1
+    assert mac.io.regs[0xE1][0] == 0
+
+
 @pytest.mark.parametrize("value", [0x0F, 0x11, 0x12])
 def test_a_write_on_macos_is_refused_unless_the_monitor_shows_usb_c(mac, rig, value):
     usb_c(mac, value)

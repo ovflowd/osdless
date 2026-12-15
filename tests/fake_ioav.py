@@ -53,6 +53,10 @@ class FakeIoKit:
         self.garble: dict[Any, int] = {}
         # A monitor that takes a Set VCP and changes nothing.
         self.ignore_sets = False
+        # Seconds after a Set VCP during which the monitor does not answer, as the PG39WCDM does
+        # after a Power Setting switch.
+        self.silent_after_set = 0.0
+        self._silent_until = 0.0
         self._pending = b""
         self._written = 0.0
         self._read = 0.0
@@ -85,6 +89,7 @@ class FakeIoKit:
                 self.violations.append(f"Set VCP 0x{code:02X}")
             elif code in self.regs and not self.ignore_sets:
                 self.regs[code] = (packet[3] << 8 | packet[4], self.regs[code][1])
+            self._silent_until = now + self.silent_after_set
         else:
             self.violations.append(f"request {packet.hex(' ')}")
         return 0
@@ -95,6 +100,8 @@ class FakeIoKit:
             self.violations.append(f"a reply read {now - self._written:.3f} s after its request")
         self._read = now
         data, self._pending = self._pending, b""
+        if now < self._silent_until:
+            data = b""
         return 0, data.ljust(size, b"\0")[:size]
 
     def vcp(self, code: int) -> bytes:

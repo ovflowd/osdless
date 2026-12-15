@@ -88,6 +88,11 @@ SETTLE = 0.2
 # A USB hub move or input switch takes longer to show up than a setting, and sending it twice would
 # disrupt the switch again, so these are read back later and never resent.
 SWITCH_SETTLE = 2.0
+# Some writes leave the monitor silent on DDC/CI for seconds (the PG39WCDM after a Power Setting
+# switch, read over IOAVService), so a read-back that gets no answer is tried again for this long
+# before the write counts as unconfirmed. Nothing is resent meanwhile.
+READBACK_WINDOW = 10.0
+READBACK_POLL = 0.5
 # ddcutil queues on its cross-instance lock while the desktop's power manager talks to the monitor,
 # so these are generous ceilings, not expected durations.
 TIMEOUT_DETECT = 30.0
@@ -1757,7 +1762,9 @@ class Monitor:
             status = self.set_value(feature, written, what)
             time.sleep(settle)
             back = self.try_read(code)
-            if not self.plausible(code, back):
+            deadline = time.monotonic() + READBACK_WINDOW
+            while not self.plausible(code, back) and time.monotonic() < deadline:
+                time.sleep(READBACK_POLL)
                 back = self.try_read(code)
             confirmed = isinstance(back, Reading) and self.plausible(code, back) and back.cur == written
             self.journal(
@@ -1767,7 +1774,10 @@ class Monitor:
             if confirmed:
                 return WriteResult(old, written, True)
             if not isinstance(back, Reading) or not self.plausible(code, back):
-                reason = "two read-backs failed or were implausible, so there is nothing safe to retry from"
+                reason = (
+                    f"the read-back failed or was implausible for {READBACK_WINDOW:g} s, "
+                    "so there is nothing safe to retry from"
+                )
                 break
             # Anything but the old value means something else changed the register (or the reply is
             # another code's data), so a second write would apply changes nobody asked for.

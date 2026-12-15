@@ -177,6 +177,7 @@ its inhibitors for 11 minutes whether or not it polls, and does not let them go 
 | Between ddcutil calls | at least 50 ms | DDC/CI, and ddcutil paces only within one process |
 | Read-back after a setting | 200 ms | |
 | Read-back after `kvm` or `input` | 2 s | A guess: the switch takes longer to show up, and sending it twice would switch again |
+| A read-back that gets no answer | read again every 0.5 s for up to 10 s | The PG39WCDM stays silent for seconds after a Power Setting write over IOAVService; nothing is resent meanwhile |
 | `detect`, capabilities, a write | 30 s, 30 s, 10 s timeouts | Generous ceilings, since ddcutil waits on its lock while another program uses the monitor |
 | A read | 10 s plus 2 s per code | Same |
 

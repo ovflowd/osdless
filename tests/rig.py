@@ -77,6 +77,8 @@ FAST = {
     "KDE_POLL": 0.05,
     "KDE_REGISTER_WAIT": 1.0,
     "SWITCH_SETTLE": 0.3,
+    "READBACK_WINDOW": 0.3,
+    "READBACK_POLL": 0.05,
 }
 REAL = {name: getattr(osdless, name) for name in FAST}
 
